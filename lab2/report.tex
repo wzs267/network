@@ -1,0 +1,141 @@
+\documentclass[12pt, a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[UTF8]{ctex}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{geometry}
+\usepackage{hyperref}
+
+\geometry{left=2.5cm, right=2.5cm, top=3cm, bottom=3cm}
+
+\definecolor{codegreen}{rgb}{0,0.6,0}
+\definecolor{codegray}{rgb}{0.5,0.5,0.5}
+\definecolor{codepurple}{rgb}{0.58,0,0.82}
+\definecolor{backcolour}{rgb}{0.95,0.95,0.92}
+
+\lstdefinestyle{mystyle}{
+    backgroundcolor=\color{backcolour},   
+    commentstyle=\color{codegreen},
+    keywordstyle=\color{magenta},
+    numberstyle=\tiny\color{codegray},
+    stringstyle=\color{codepurple},
+    basicstyle=\ttfamily\footnotesize,
+    breakatwhitespace=false,         
+    breaklines=true,                 
+    captionpos=b,                    
+    keepspaces=true,                 
+    numbers=left,                    
+    numbersep=5pt,                  
+    showspaces=false,                
+    showstringspaces=false,
+    showtabs=false,                  
+    tabsize=2,
+    language=C++
+}
+
+\lstset{style=mystyle}
+
+\title{计算机网络实验报告：基于UDP的可靠传输协议设计与实现}
+\author{王泽舜 学号：2310655}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{实验目的与要求}
+本实验旨在利用数据报套接字（UDP）在用户空间实现一个面向连接的可靠数据传输协议（RTP）。主要功能要求包括：
+\begin{itemize}
+    \item \textbf{连接管理}：实现建立连接（三次握手）、关闭连接（四次挥手）及异常处理。
+    \item \textbf{差错检测}：使用校验和（Checksum）进行数据完整性校验。
+    \item \textbf{确认重传}：支持流水线传输，采用选择确认（SACK）机制。
+    \item \textbf{流量控制}：实现固定大小的滑动窗口机制。
+    \item \textbf{拥塞控制}：实现经典的 RENO 算法（慢启动、拥塞避免、快速重传与快速恢复）。
+\end{itemize}
+
+\section{协议架构设计}
+
+\subsection{代码文件结构：}
+程序采用面向对象的设计，将协议逻辑封装在 \texttt{RTPEndpoint} 基类中，并通过派生类 \texttt{RTPSender} 和 \texttt{RTPReceiver} 实现发送端和接收端的特定行为。
+\begin{itemize}
+    \item \textbf{RTPEndpoint}：负责底层 Socket 通信、报文封装/解封、RTT 估计及拥塞控制状态维护。
+    \item \textbf{RTPSender}：管理发送缓冲区、处理 ACK/SACK、执行重传逻辑及拥塞控制算法。
+    \item \textbf{RTPReceiver}：管理接收缓冲区、处理乱序报文、生成 SACK 块并负责文件持久化。
+\end{itemize}
+
+\subsection{报文格式设计}
+RTP 头部定义如下，包含序列号、确认号、标志位及 SACK 相关字段：
+\begin{lstlisting}[caption=RTPHeader 结构定义]
+struct RTPHeader {
+    uint32_t seq;              // 序列号
+    uint32_t ack;              // 确认号
+    uint8_t flags;             // 标志位 (SYN, ACK, FIN, DAT, SACK)
+    uint8_t reserved;          // 保留字段
+    uint16_t window_size;      // 接收窗口大小
+    uint16_t checksum;         // 校验和
+    uint16_t data_length;      // 数据长度
+    uint8_t num_sack_ranges;   // SACK 块数
+    uint8_t reserved2;         // 保留
+};
+\end{lstlisting}
+
+\section{关键算法与实现}
+
+\subsection{可靠传输机制}
+\subsubsection{校验和计算}
+采用 16 位累加和算法，对报文头部及数据进行校验。发送方计算校验和并填入头部，接收方重新计算并比对，若不一致则丢弃该包。
+
+\subsubsection{选择确认 (SACK)}
+为了提高丢包后的恢复效率，协议实现了 SACK 机制。接收端在 \texttt{recv\_buffer} 中缓存乱序报文，并在 ACK 中携带已收到的非连续区间。
+\begin{lstlisting}[caption=SACK 块处理逻辑]
+// 发送端处理 SACK 块
+for (const auto& block : sack_blocks) {
+    for (auto it = send_buffer.begin(); it != send_buffer.end(); ++it) {
+        uint32_t seq = it->first;
+        uint32_t end_seq = seq + it->second.data.size();
+        if (seq >= block.start_seq && end_seq <= block.end_seq) {
+            it->second.acked = true; // 标记为已确认，无需重传
+        }
+    }
+}
+\end{lstlisting}
+
+\subsection{拥塞控制 (RENO 算法)}
+发送端实现了完整的 RENO 状态机，包括慢启动、拥塞避免和快速恢复。
+\begin{lstlisting}[caption=RENO 拥塞控制状态转换]
+void handleNewAck() {
+    if (cong_state == SLOW_START) {
+        cwnd += MSS; // 慢启动：指数增长
+        if (cwnd >= ssthresh) cong_state = CONGESTION_AVOIDANCE;
+    } else if (cong_state == CONGESTION_AVOIDANCE) {
+        cwnd += (MSS * MSS) / cwnd; // 拥塞避免：线性增长
+    } else if (cong_state == FAST_RECOVERY) {
+        cwnd = ssthresh; // 退出快速恢复
+        cong_state = CONGESTION_AVOIDANCE;
+    }
+}
+\end{lstlisting}
+
+\subsection{流量控制}
+通过 \texttt{getAvailableSendWindow} 函数动态计算可发送的数据量，该值受拥塞窗口 \texttt{cwnd} 和接收端宣告窗口的共同约束：
+\begin{equation}
+    EffectiveWindow = \min(cwnd, ReceiverWindow - InFlightData)
+\end{equation}
+
+\section{测试结果与分析}
+
+\subsection{正确性验证}
+在测试环境中，通过传输 1MB 的测试文件并使用 \texttt{cmp} 命令进行比对，结果显示文件完全一致。日志记录显示协议成功处理了多次丢包导致的快速重传。
+
+\subsection{性能分析}
+\begin{itemize}
+    \item \textbf{吞吐率}：在 0\% 丢包率下，吞吐率接近带宽上限。在模拟丢包环境下，由于 SACK 和 RENO 的存在，吞吐率保持在较高水平。
+    \item \textbf{RTT 估计}：平滑 RTT（SRTT）能够准确跟踪网络延迟变化，动态调整 RTO，有效平衡了重传响应速度与误判率。
+\end{itemize}
+
+\section{总结}
+本实验成功实现了一个功能完备的可靠传输协议。通过 SACK 机制显著提升了乱序环境下的传输效率，RENO 算法保证了网络资源的公平利用。实验结果证明了协议设计的合理性与实现的健壮性。
+
+\end{document}
